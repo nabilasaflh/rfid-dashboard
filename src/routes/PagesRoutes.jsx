@@ -1,4 +1,5 @@
 import { lazy } from 'react';
+import RFIDReaderTest from 'views/RFIDReaderTest';
 
 // project-imports
 import Loadable from 'components/Loadable';
@@ -19,6 +20,10 @@ const ChangePasswordPage = Loadable(
 const PagesRoutes = {
   path: '/',
   children: [
+        {
+      path: 'rfid-reader-test',
+      element: <RFIDReaderTest />
+    },
     {
       path: '/',
       element: <AuthLayout />,

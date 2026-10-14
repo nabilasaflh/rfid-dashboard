@@ -84,37 +84,44 @@ export async function scanRFID(timeoutMs = 15000) {
         try {
           while (!finished && !stopRequested) {
             const { value, done } = await reader.read();
+
             if (done) break;
             if (!value?.length) continue;
 
             console.log("RFID RX:", toHex(value));
 
-            const merged = new Uint8Array(buffer.length + value.length);
+            const merged = new Uint8Array(
+              buffer.length + value.length
+            );
+
             merged.set(buffer);
             merged.set(value, buffer.length);
-            buffer = merged;           
+            buffer = merged;
 
-for (let i = 0; i + 22 <= buffer.length; i++) {
-  const frame = buffer.slice(i, i + 22);
-  const hex = toHex(frame);
+            // Cari frame respons RFID sepanjang 22 byte.
+            for (let i = 0; i + 22 <= buffer.length; i++) {
+              const frame = buffer.slice(i, i + 22);
+              const hex = toHex(frame);
 
-  if (hex.startsWith("1500010101010C00")) {
-    console.log("FRAME RFID DITEMUKAN:", hex);
+              if (!hex.startsWith("1500010101010C00")) {
+                continue;
+              }
 
-    const epc = hex.slice(16, 38);
+              console.log("FRAME RFID DITEMUKAN:", hex);
 
-console.log("EPC terdeteksi:", epc);
-finish(epc);
-return;
+              // EPC kandidat berdasarkan bagian data yang konsisten
+              // pada frame yang sudah terlihat di log.
+              const epc = hex.slice(16, 38);
 
-    // Belum mengembalikan hasil sebelum format EPC terverifikasi
-    buffer = buffer.slice(i + 22);
-    break;
-  }
-}
+              console.log("EPC terdeteksi:", epc);
 
+              finish(epc);
+              return;
+            }
+
+            // Pertahankan sisa data untuk frame yang belum lengkap.
             if (buffer.length > 256) {
-              buffer = buffer.slice(-20);
+              buffer = buffer.slice(-21);
             }
           }
 
@@ -142,6 +149,7 @@ return;
 
 export async function stopRFIDScan() {
   stopRequested = true;
+
   try {
     await port?.readable?.cancel();
   } catch {}

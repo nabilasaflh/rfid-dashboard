@@ -11,14 +11,15 @@ app.use(cors());
 app.use(express.json());
 
 const db = mysql.createPool({
-  host: process.env.DB_HOST,
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
+  host: process.env.DB_HOST || '127.0.0.1',
+  user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME,
-  port: Number(process.env.DB_PORT),
+  port: Number(process.env.DB_PORT) || 3306,
   waitForConnections: true,
   connectionLimit: 10,
-  queueLimit: 0
+  queueLimit: 0,
+  connectTimeout: 10000
 });
 
 async function createTables() {
@@ -120,7 +121,7 @@ async function createTables() {
     CREATE TABLE IF NOT EXISTS stok_xerafy_tag (
       id INT AUTO_INCREMENT PRIMARY KEY,
       number_order INT NOT NULL,
-      rfid VARCHAR(255) NOT NULL UNIQUE,
+      rfid VARCHAR(255) NULL UNIQUE,
       scanned_at DATETIME NULL,
       status VARCHAR(50) NOT NULL DEFAULT 'AVAILABLE',
       final_rfid VARCHAR(255) NULL,
@@ -129,6 +130,11 @@ async function createTables() {
       tanggal_keluar DATETIME NULL
     )
   `);
+
+  await db.query(`
+  ALTER TABLE stok_xerafy_tag
+  MODIFY COLUMN rfid VARCHAR(255) NULL
+`);
 
   const xerafyColumns = [
     ['final_rfid', 'VARCHAR(255) NULL'],
@@ -1100,34 +1106,47 @@ app.get('/api/scan-xerafy', async (req, res) => {
   }
 });
 
+
+
 app.post('/api/scan-xerafy', async (req, res) => {
   try {
-    const rfid = String(req.body.rfid || '').trim();
+    const rawRFID = req.body.rfid;
 
-    if (!rfid) {
-      return res.status(400).json({ message: 'RFID wajib diisi' });
-    }
+    // RFID kosong disimpan sebagai NULL.
+    const rfid =
+      rawRFID == null || String(rawRFID).trim() === ''
+        ? null
+        : String(rawRFID).trim();
 
-    const [existing] = await db.query(
-      'SELECT id FROM stok_xerafy_tag WHERE rfid = ?',
-      [rfid]
-    );
+    // Cek duplikat hanya jika EPC memiliki nilai.
+    if (rfid !== null) {
+      const [existing] = await db.query(
+        'SELECT id FROM stok_xerafy_tag WHERE rfid = ?',
+        [rfid]
+      );
 
-    if (existing.length) {
-      return res.status(409).json({ message: 'RFID sudah pernah discan' });
+      if (existing.length) {
+        return res.status(409).json({
+          message: 'RFID sudah pernah discan',
+          id: existing[0].id
+        });
+      }
     }
 
     const [last] = await db.query(`
-      SELECT number_order FROM stok_xerafy_tag
-      ORDER BY number_order DESC LIMIT 1
+      SELECT number_order
+      FROM stok_xerafy_tag
+      ORDER BY number_order DESC
+      LIMIT 1
     `);
 
     const numberOrder = last.length
       ? Number(last[0].number_order) + 1
       : 1;
 
-    await db.query(`
-      INSERT INTO stok_xerafy_tag (number_order, rfid, scanned_at, status)
+    const [insert] = await db.query(`
+      INSERT INTO stok_xerafy_tag
+        (number_order, rfid, scanned_at, status)
       VALUES (?, ?, NOW(), 'AVAILABLE')
     `, [numberOrder, rfid]);
 
@@ -1138,16 +1157,150 @@ app.post('/api/scan-xerafy', async (req, res) => {
     `);
 
     res.json({
-      message: 'Xerafy berhasil discan',
+      message: 'Hasil scan berhasil disimpan',
+      id: insert.insertId,
       number_order: numberOrder,
       rfid
     });
+
   } catch (error) {
     console.error('ERROR SCAN XERAFY:', error);
+
     res.status(500).json({
       message: 'Gagal menyimpan hasil scan Xerafy',
       error: error.message
     });
+  }
+});
+
+app.post('/api/scan-xerafy/validate-rfid', async (req, res) => {
+  try {
+    const id = Number(req.body.id);
+    const rfid = String(req.body.rfid || '').trim().toUpperCase();
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ message: 'ID Xerafy tidak valid' });
+    }
+
+    if (!/^(?:[0-9A-F]{4}){1,31}$/.test(rfid)) {
+      return res.status(400).json({ message: 'Format EPC tidak valid' });
+    }
+
+    const [rows] = await db.query(
+      'SELECT id, status FROM stok_xerafy_tag WHERE id = ? LIMIT 1',
+      [id]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({ message: 'Data Xerafy tidak ditemukan' });
+    }
+
+    if (rows[0].status !== 'AVAILABLE') {
+      return res.status(409).json({
+        message: 'Xerafy yang sudah digunakan tidak dapat diubah'
+      });
+    }
+
+    const [duplicate] = await db.query(
+      `SELECT id FROM stok_xerafy_tag
+       WHERE UPPER(rfid) = ? AND id <> ? LIMIT 1`,
+      [rfid, id]
+    );
+
+    if (duplicate.length) {
+      return res.status(409).json({
+        message: 'EPC baru sudah digunakan oleh tag lain',
+        id: duplicate[0].id
+      });
+    }
+
+    res.json({ valid: true, id, rfid });
+
+  } catch (error) {
+    console.error('ERROR VALIDASI EPC XERAFY:', error);
+    res.status(500).json({
+      message: 'Gagal memvalidasi EPC Xerafy',
+      error: error.message
+    });
+  }
+});
+
+app.put('/api/scan-xerafy/:id/rfid', async (req, res) => {
+  let connection;
+
+  try {
+    connection = await db.getConnection();
+
+    const id = Number(req.params.id);
+    const rfid = String(req.body.rfid || '').trim().toUpperCase();
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ message: 'ID Xerafy tidak valid' });
+    }
+
+    if (!/^(?:[0-9A-F]{4}){1,31}$/.test(rfid)) {
+      return res.status(400).json({ message: 'Format EPC tidak valid' });
+    }
+
+    await connection.beginTransaction();
+
+    const [rows] = await connection.query(
+      `SELECT id, status FROM stok_xerafy_tag
+       WHERE id = ? LIMIT 1 FOR UPDATE`,
+      [id]
+    );
+
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ message: 'Data Xerafy tidak ditemukan' });
+    }
+
+    if (rows[0].status !== 'AVAILABLE') {
+      await connection.rollback();
+      return res.status(409).json({
+        message: 'Xerafy yang sudah digunakan tidak dapat diubah'
+      });
+    }
+
+    const [duplicate] = await connection.query(
+      `SELECT id FROM stok_xerafy_tag
+       WHERE UPPER(rfid) = ? AND id <> ? LIMIT 1`,
+      [rfid, id]
+    );
+
+    if (duplicate.length) {
+      await connection.rollback();
+      return res.status(409).json({
+        message: 'EPC baru sudah digunakan oleh tag lain'
+      });
+    }
+
+    await connection.query(
+      'UPDATE stok_xerafy_tag SET rfid = ? WHERE id = ?',
+      [rfid, id]
+    );
+
+    await connection.commit();
+
+    res.json({
+      message: 'EPC Xerafy berhasil diperbarui',
+      data: { id, rfid }
+    });
+
+  } catch (error) {
+    try {
+      await connection?.rollback();
+    } catch {}
+
+    console.error('ERROR UPDATE EPC XERAFY:', error);
+
+    res.status(500).json({
+      message: 'Gagal memperbarui EPC Xerafy',
+      error: error.message
+    });
+
+  } finally {
+    connection?.release();
   }
 });
 

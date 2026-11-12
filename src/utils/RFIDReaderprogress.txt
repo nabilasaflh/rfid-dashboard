@@ -1,0 +1,362 @@
+
+let port = null;
+let scanning = false;
+let writing = false;
+let activeReader = null;
+
+const CONFIG = {
+  baudRate: 57600,
+  dataBits: 8,
+  stopBits: 1,
+  parity: "none",
+  flowControl: "none,
+};
+
+const INVENTORY = new Uint8Array([0x06, 0xff, 0x01, 0x04, 0x00, 0x7e, 0xf3]);
+const HEADER = [0x15, 0x00, 0x01, 0x01, 0x01, 0x01, 0x0c];
+const FRAME_LENGTH = 22;
+
+const toHex = b =>
+  Array.from(b, x => x.toString(16).padStart(2, "0").toUpperCase()).join("");
+
+const validateEPC = value => {
+  const epc = String(value ?? "").replace(/\s/g, "").toUpperCase();
+  if (!/^(?:[0-9A-F]{4}){1,15}$/.test(epc))
+    throw new Error("EPC harus berupa HEX, panjang 4–60 karakter.");
+  return epc;
+};
+
+function crc16(data) {
+  let crc = 0xffff;
+  for (const b of data) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++)
+      crc = crc & 1 ? (crc >>> 1) ^ 0x8408 : crc >>> 1;
+  }
+  return crc & 0xffff;
+}
+
+function writeFrame(epc) {
+  const bytes = epc.match(/.{2}/g).map(x => parseInt(x, 16));
+  const body = [0x00, 0x04, bytes.length / 2, 0, 0, 0, 0, ...bytes];
+  const packet = [body.length + 2, ...body];
+  const crc = crc16(packet);
+  return new Uint8Array([...packet, crc & 255, crc >>> 8]);
+}
+
+export async function connectRFIDReader() {
+  if (!("serial" in navigator))
+    throw new Error("Browser tidak mendukung Web Serial.");
+
+  if (port?.readable && port?.writable) return port;
+
+  const ports = await navigator.serial.getPorts();
+  port = ports[0] || await navigator.serial.requestPort();
+  await port.open(CONFIG);
+  return port;
+}
+
+export async function writeRFID(value) {
+  const epc = validateEPC(value);
+  if (scanning || writing) throw new Error("Reader sedang digunakan.");
+
+  writing = true;
+  let reader, writer, timer;
+
+  try {
+    await connectRFIDReader();
+    reader = port.readable.getReader();
+    writer = port.writable.getWriter();
+    activeReader = reader;
+
+    const frame = writeFrame(epc);
+    console.log("[RFID] WRITE TX:", toHex(frame));
+    await writer.write(frame);
+
+    const result = await Promise.race([
+      reader.read(),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), 800);
+      }),
+    ]);
+
+    if (!result || result.done || !result.value?.length)
+      throw new Error("Tidak ada respons WRITE dalam 800 ms.");
+
+    const rx = result.value;
+    console.log("[RFID] WRITE RX:", toHex(rx));
+
+    for (let i = 0; i <= rx.length - 6; i++) {
+      if (rx[i] !== 0x05 || rx[i + 2] !== 0x04) continue;
+
+      const status = rx[i + 3];
+      if (status === 0) return { acknowledged: true, epc };
+
+      const code = status.toString(16).toUpperCase().padStart(2, "0");
+      const errors = {
+        FA: "Komunikasi dengan tag gagal.",
+        FB: "Reader tidak menemukan tag yang bisa dioperasikan.",
+        FC: "Tag mengembalikan kode error.",
+        FD: "Panjang perintah salah.",
+        FE: "Perintah atau CRC tidak valid.",
+        FF: "Parameter perintah tidak valid.",
+      };
+      throw new Error(errors[code] || `WRITE gagal: status ${code}.`);
+    }
+
+    throw new Error("Respons WRITE tidak dikenali.");
+  } finally {
+    clearTimeout(timer);
+    try { await reader?.cancel(); } catch {}
+    try { reader?.releaseLock(); } catch {}
+    try { writer?.releaseLock(); } catch {}
+    activeReader = null;
+    writing = false;
+  }
+}
+
+export async function scanRFID(timeoutMs = 5000, mode = "xerafy") {
+  if (scanning || writing) throw new Error("Reader sedang digunakan.");
+  scanning = true;
+
+  let reader, writer, retry, timeout;
+
+  try {
+    await connectRFIDReader();
+    reader = port.readable.getReader();
+    writer = port.writable.getWriter();
+    activeReader = reader;
+
+    return await new Promise((resolve, reject) => {
+      let buffer = new Uint8Array(0);
+      let done = false;
+
+      const finish = (value, error) => {
+        if (done) return;
+        done = true;
+        clearInterval(retry);
+        clearTimeout(timeout);
+        reader.cancel().catch(() => {});
+        error ? reject(error) : resolve(value);
+      };
+
+      const send = () => {
+        if (!done) writer.write(INVENTORY).catch(e => finish(null, e));
+      };
+
+      send();
+      retry = setInterval(send, 500);
+      timeout = setTimeout(() => finish(null), timeoutMs);
+
+      (async () => {
+        try {
+          while (!done) {
+            const { value, done: ended } = await reader.read();
+            if (ended) break;
+            if (!value?.length) continue;
+
+            console.log("[RFID] RX:", toHex(value));
+            const merged = new Uint8Array(buffer.length + value.length);
+            merged.set(buffer);
+            merged.set(value, buffer.length);
+            buffer = merged;
+
+            while (buffer.length >= 8) {
+              if (buffer[0] === 0x07 && buffer[1] === 0 &&
+                  buffer[2] === 1) {
+                buffer = buffer.slice(8);
+                continue;
+              }
+
+              let index = -1;
+              for (let i = 0; i <= buffer.length - HEADER.length; i++) {
+                if (HEADER.every((b, j) => buffer[i + j] === b)) {
+                  index = i;
+                  break;
+                }
+              }
+
+              if (index < 0) {
+                buffer = buffer.slice(-(HEADER.length - 1));
+                break;
+              }
+
+              if (buffer.length - index < FRAME_LENGTH) {
+                buffer = buffer.slice(index);
+                break;
+              }
+
+              const frame = buffer.slice(index, index + FRAME_LENGTH);
+              buffer = buffer.slice(index + FRAME_LENGTH);
+              const epc = toHex(frame.slice(7, 19));
+
+              if (epc.length === 24 && !/^0+$/.test(epc)) {
+                console.log("[RFID] EPC:", epc);
+                finish(epc);
+                return;
+              }
+            }
+
+            if (mode === "sticker" && buffer.length >= 8) {
+              const text = new TextDecoder().decode(buffer)
+                .replace(/\0/g, "").trim();
+              if (/^[\x20-\x7E]+$/.test(text)) {
+                finish(text);
+                return;
+              }
+            }
+          }
+          finish(null);
+        } catch (error) {
+          finish(null, error);
+        }
+      })();
+    });
+  } finally {
+    clearInterval(retry);
+    clearTimeout(timeout);
+    try { reader?.releaseLock(); } catch {}
+    try { writer?.releaseLock(); } catch {}
+    activeReader = null;
+    scanning = false;
+  }
+}
+
+export const scanXerafy = (t = 5000) => scanRFID(t, "xerafy");
+export const scanSticker = (t = 5000) => scanRFID(t, "sticker");
+
+export async function stopRFIDScan() {
+  try { await activeReader?.cancel(); } catch {}
+}
+
+export async function disconnectRFIDReader() {
+  await stopRFIDScan();
+  while (scanning || writing)
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+  try {
+    if (port?.readable && port?.writable) await port.close();
+  } catch (error) {
+    console.error("[RFID] Gagal menutup port:", error);
+  }
+  port = null;
+}
+
+export const isRFIDConnected = () =>
+  Boolean(port?.readable && port?.writable);
+export const isRFIDScanning = () => scanning;
+
+
+
+
+
+//biar proses write nya cepet
+
+export async function writeRFID(value, timeoutMs = 3000) {
+  if (scanning || writing) {
+    throw new Error("Reader sedang digunakan.");
+  }
+
+  const started = performance.now();
+  const epc = toHex(encodeEPC(value));
+  const frame = buildWriteEPCFrame(epc);
+
+  writing = true;
+
+  let reader = null;
+  let writer = null;
+  let responseReceived = false;
+  let timeoutId;
+
+  try {
+    await connectRFIDReader();
+
+    reader = port.readable.getReader();
+    writer = port.writable.getWriter();
+
+    console.log("[WRITE] TX:", toHex(frame));
+
+    const responsePromise = readWriteResponse(reader, timeoutMs);
+
+    await writer.write(frame);
+    console.log("[WRITE] Perintah terkirim.");
+
+    const response = await Promise.race([
+      responsePromise,
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error("WRITE timeout.")),
+          timeoutMs
+        );
+      }),
+    ]);
+
+    responseReceived = true;
+
+    console.log("[WRITE] RX:", toHex(response.frame));
+
+    if (response.status === 0xfa) {
+      throw new Error("WRITE gagal (FA): komunikasi dengan tag gagal.");
+    }
+
+    if (response.status === 0xfb) {
+      throw new Error("WRITE gagal (FB): tag tidak ditemukan.");
+    }
+
+    if (response.status !== 0x00) {
+      throw new Error(
+        `WRITE gagal. Status: 0x${response.status.toString(16).toUpperCase()}`
+      );
+    }
+
+    return {
+      success: true,
+      acknowledged: true,
+      verified: false,
+      epc,
+    };
+
+  } finally {
+    clearTimeout(timeoutId);
+
+    // Jika respons sudah diterima, tidak perlu cancel stream.
+    if (reader) {
+      if (responseReceived) {
+        try {
+          reader.releaseLock();
+        } catch {}
+      } else {
+        // Jika timeout, batalkan secara asynchronous.
+        // Jangan menunggu cancel() karena bisa menggantung.
+        reader.cancel().then(
+          () => {
+            try {
+              reader.releaseLock();
+            } catch {}
+          },
+          () => {}
+        );
+      }
+    }
+
+    try {
+      writer?.releaseLock();
+    } catch {}
+
+    writing = false;
+
+    console.log(
+      `[WRITE] Durasi: ${((performance.now() - started) / 1000).toFixed(2)} detik`
+    );
+  }
+}
+
+
+
+
+
+
+
+
+
+

@@ -500,7 +500,7 @@ export default function ScanXerafy() {
           <table style={s.table}>
             <thead>
               <tr style={{ background: '#eaf0f7' }}>
-                {['Pilih', 'No', 'RFID Sementara', 'Waktu Scan', 'Waktu Pairing', 'Status Pairing'].map(x =>
+                {['Pilih', 'No', 'RFID', 'Waktu Scan', 'Waktu Pairing', 'Status Pairing'].map(x =>
                   <th key={x} style={s.head}>{x}</th>
                 )}
               </tr>

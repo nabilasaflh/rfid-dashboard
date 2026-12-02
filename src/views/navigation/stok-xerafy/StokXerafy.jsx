@@ -381,7 +381,7 @@ export default function StokXerafy() {
               <thead>
                 <tr style={{ background: '#eaf0f7' }}>
                   {[
-                    'Nomor Urut', 'RFID Sementara',
+                    'Nomor Urut', 'RFID',
                     'Tanggal Masuk', 'Tanggal Keluar', 'Status'
                   ].map(title => (
                     <th key={title} style={s.th}>{title}</th>

@@ -7,7 +7,6 @@ import { passwordSchema } from 'utils/validationSchema';
 
 // Assets
 import BackgroundImage from 'assets/images/background login.jpg';
-import Logo from 'assets/images/logo indocement 1.png';
 import Gradient from 'assets/images/image 4.png';
 
 // ==============================|| AUTH LOGIN FORM ||============================== //
@@ -130,27 +129,6 @@ export default function AuthLoginForm({ link }) {
           justifyContent: 'center'
         }}
       >
-        {/* ================= LOGO ================= */}
-
-        <div
-          style={{
-            width: '100%',
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-            marginBottom: '14px'
-          }}
-        >
-          <img
-            src={Logo}
-            alt="Indocement"
-            style={{
-              width: '90px',
-              height: '110px',
-              objectFit: 'contain'
-            }}
-          />
-        </div>
 
         {/* ================= TITLE ================= */}
 

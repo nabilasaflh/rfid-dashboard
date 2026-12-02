@@ -54,18 +54,41 @@ export default function History() {
   const [lastReload, setLastReload] = useState(null);
 
   const fetchData = async () => {
-    try {
-      setLoading(true);
-      const res = await fetch(`${API}/api/rfid-with-status`);
-      const result = await res.json();
-      setData(result.filter(x => x.process_status === 'COMPLETE'));
-      setLastReload(new Date());
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
+  try {
+    setLoading(true);
+
+    const res = await fetch(`${API}/api/rfid-with-status`);
+
+    if (!res.ok) {
+      throw new Error('Gagal mengambil data History');
     }
-  };
+
+    const result = await res.json();
+
+    if (!Array.isArray(result)) {
+      throw new Error('Format data History tidak valid');
+    }
+
+    const completedData = result.filter(x => {
+      const stickerComplete =
+        String(x.ktgr || '').trim().toUpperCase() === 'RFID STICKER' &&
+        String(x.sticker_status || '').trim().toUpperCase() === 'COMPLETE';
+
+      const xerafyComplete =
+        String(x.process_status || '').trim().toUpperCase() === 'COMPLETE';
+
+      return stickerComplete || xerafyComplete;
+    });
+
+    setData(completedData);
+    setLastReload(new Date());
+
+  } catch (e) {
+    console.error('ERROR HISTORY:', e);
+  } finally {
+    setLoading(false);
+  }
+};
 
   useEffect(() => { fetchData(); }, []);
 

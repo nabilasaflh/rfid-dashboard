@@ -52,7 +52,6 @@ export default function ScanXerafy() {
   const checkReader = () =>
     setReaderStatus(isRFIDConnected() ? 'Connected' : 'Disconnected');
 
-  // Ambil data dari database
   const fetchData = async () => {
     try {
       setLoading(true);
@@ -72,7 +71,6 @@ export default function ScanXerafy() {
     }
   };
 
-  // Hubungkan reader
   const handleConnect = async () => {
     if (busy || scanning) return;
     try {
@@ -88,7 +86,6 @@ export default function ScanXerafy() {
     }
   };
 
-  // Putuskan koneksi reader
   const handleDisconnect = async () => {
     if (busy || scanning) return;
     try {
@@ -104,10 +101,8 @@ export default function ScanXerafy() {
     }
   };
 
-  // Scan dan simpan EPC ke database
   const startScan = async () => {
     if (busy || scanning) return;
-
     try {
       setScanning(true);
       setLastScanned('');
@@ -125,13 +120,11 @@ export default function ScanXerafy() {
       });
 
       const result = await res.json().catch(() => ({}));
-
       if (res.status === 409) {
         console.warn('[Xerafy] RFID sudah pernah tercatat:', rfid);
         return;
       }
       if (!res.ok) throw new Error(result.message || 'Gagal menyimpan RFID.');
-
       await fetchData();
     } catch (error) {
       console.error('[Xerafy] Scan:', error);
@@ -152,13 +145,9 @@ export default function ScanXerafy() {
     }
   };
 
-  // Pilih baris tabel
   const toggleSelected = id =>
-    setSelected(prev =>
-      prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
-    );
+    setSelected(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
 
-  // Hapus data yang dipilih
   const deleteSelected = async () => {
     if (!selected.length) return alert('Pilih Xerafy yang ingin dihapus.');
     if (!window.confirm(`Hapus ${selected.length} Xerafy yang dipilih?`)) return;
@@ -166,9 +155,7 @@ export default function ScanXerafy() {
     try {
       setDeleting(true);
       for (const id of selected) {
-        const res = await fetch(`${API}/api/scan-xerafy/${id}`, {
-          method: 'DELETE',
-        });
+        const res = await fetch(`${API}/api/scan-xerafy/${id}`, { method: 'DELETE' });
         const result = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(result.message || `Gagal menghapus data ${id}.`);
       }
@@ -188,69 +175,150 @@ export default function ScanXerafy() {
     setShowWriteCard(true);
   };
 
-  // WRITE EPC dan perbarui baris database yang sama
   const handleWriteRFID = async () => {
     const epc = writeRFID.trim().toUpperCase();
 
-    if (!/^(?:[0-9A-F]{4}){1,31}$/.test(epc)) {
-      setWriteMessage('EPC harus HEX dengan panjang kelipatan 4, maksimal 124 karakter.');
+    const normalizeEPC = value =>
+      String(value || '')
+        .replace(/[\s:-]/g, '')
+        .toUpperCase();
+
+    if (!/^(?:[0-9A-F]{4}){1,15}$/.test(epc)) {
+      setWriteMessage(
+        'EPC harus HEX dengan panjang kelipatan 4, maksimal 60 karakter (30 byte).'
+      );
       return;
     }
-    if (writingRFID || scanning) return setWriteMessage('Reader sedang digunakan.');
-    if (!connected) return setWriteMessage('Hubungkan reader terlebih dahulu.');
-    if (selected.length !== 1) return setWriteMessage('Pilih tepat satu data Xerafy.');
+
+    if (writingRFID || scanning) {
+      setWriteMessage('Reader sedang digunakan.');
+      return;
+    }
+
+    if (!connected) {
+      setWriteMessage('Hubungkan reader terlebih dahulu.');
+      return;
+    }
+
+    if (selected.length !== 1) {
+      setWriteMessage('Pilih tepat satu data Xerafy.');
+      return;
+    }
 
     const id = selected[0];
+
     setWritingRFID(true);
     setWriteMessage('Memvalidasi EPC tujuan...');
 
-    let acknowledged = false;
+    let physicalVerified = false;
 
     try {
-      // Cek EPC tujuan sebelum mengubah tag fisik.
-      const check = await fetch(`${API}/api/scan-xerafy/validate-rfid`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, rfid: epc }),
-      });
-      const checkResult = await check.json().catch(() => ({}));
-      if (!check.ok) throw new Error(checkResult.message || 'EPC tujuan tidak tersedia.');
+      // Ambil data terbaru.
+      const check = await fetch(`${API}/api/scan-xerafy`);
+      const records = await check.json().catch(() => []);
 
-      // Baca EPC lama langsung dari tag.
-      setWriteMessage('Membaca EPC tag...');
-      const oldEPC = String(await scanRFID(4000, 'xerafy') || '')
-        .trim().toUpperCase();
+      if (!check.ok || !Array.isArray(records)) {
+        throw new Error('Gagal mengambil data Xerafy.');
+      }
 
-      if (!oldEPC) throw new Error('Tag tidak terbaca. Periksa posisi tag.');
-      if (oldEPC === epc) throw new Error('EPC tag sudah sama dengan EPC tujuan.');
+      const selectedRecord = records.find(
+        item => Number(item.id) === Number(id)
+      );
+
+      if (!selectedRecord) {
+        throw new Error('Data Xerafy tidak ditemukan.');
+      }
+
+      if (
+        String(selectedRecord.status || '').toUpperCase() !== 'AVAILABLE'
+      ) {
+        throw new Error('Xerafy sudah digunakan dan tidak dapat diubah.');
+      }
+
+      // Validasi EPC tujuan agar tidak duplikat.
+      const duplicate = records.find(item =>
+        Number(item.id) !== Number(id) &&
+        normalizeEPC(item.rfid) === epc
+      );
+
+      if (duplicate) {
+        throw new Error('EPC tujuan sudah digunakan oleh data Xerafy lain.');
+      }
+
+      const oldEPC = normalizeEPC(selectedRecord.rfid);
+
+      if (!oldEPC) {
+        throw new Error(
+          'EPC lama tidak ditemukan di database. Scan tag terlebih dahulu.'
+        );
+      }
+
+      if (oldEPC === epc) {
+        throw new Error('EPC baru sama dengan EPC yang sekarang.');
+      }
 
       console.log('[WRITE] EPC lama:', oldEPC);
       console.log('[WRITE] EPC baru:', epc);
 
-      // Kirim WRITE satu kali.
+      // Kirim perintah WRITE satu kali saja.
+      // Error ACK tidak langsung dianggap sebagai kegagalan fisik.
+      let writeError = null;
+
       setWriteMessage('Mengirim perintah WRITE...');
-      const result = await writeRFIDToTag(epc, oldEPC, 3000);
 
-      if (!result?.success || !result?.acknowledged) {
-        throw new Error('Reader belum memberikan ACK WRITE berhasil.');
-      }
-      acknowledged = true;
-
-      // Verifikasi dengan scan, bukan mengirim WRITE ulang.
-      setWriteMessage('WRITE diterima. Memverifikasi EPC...');
-      let verified = null;
-
-      for (let attempt = 0; attempt < 2; attempt++) {
-        verified = await scanRFID(2500, 'xerafy');
-        if (String(verified || '').trim().toUpperCase() === epc) break;
+      try {
+        const result = await writeRFIDToTag(epc, oldEPC, 3000);
+        console.log('[WRITE] Respons reader:', result);
+      } catch (error) {
+        writeError = error;
+        console.warn(
+          '[WRITE] Respons WRITE tidak diterima dengan normal:',
+          error.message
+        );
       }
 
-      if (String(verified || '').trim().toUpperCase() !== epc) {
-        throw new Error('ACK diterima, tetapi EPC baru belum terbaca saat verifikasi. Database belum diubah.');
+      // Verifikasi berdasarkan EPC fisik.
+      setWriteMessage('Memverifikasi EPC pada tag...');
+
+      let actualEPC = '';
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          console.log(`[WRITE] Verifikasi ${attempt}/3`);
+
+          const scanned = await scanRFID(2500);
+          actualEPC = normalizeEPC(scanned);
+
+          console.log('[WRITE] EPC hasil scan:', actualEPC || '(tidak terbaca)');
+
+          if (actualEPC === epc) {
+            physicalVerified = true;
+            break;
+          }
+        } catch (scanError) {
+          console.warn(
+            `[WRITE] Verifikasi ${attempt} gagal:`,
+            scanError.message
+          );
+        }
       }
 
-      // Update EPC pada ID baris yang sama.
-      setWriteMessage('EPC terverifikasi. Memperbarui database...');
+      // EPC fisik harus benar-benar sesuai.
+      if (!physicalVerified) {
+        throw new Error(
+          actualEPC
+            ? `EPC belum berubah sesuai tujuan. EPC terbaca: ${actualEPC}`
+            : `Tag belum dapat diverifikasi. ${
+                writeError?.message || 'Tidak ada EPC yang terbaca.'
+              }`
+        );
+      }
+
+      console.log('[WRITE] EPC fisik berhasil diverifikasi:', epc);
+
+      // Update database hanya setelah EPC fisik cocok.
+      setWriteMessage('WRITE berhasil. Memperbarui database...');
+
       const update = await fetch(`${API}/api/scan-xerafy/${id}/rfid`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -258,30 +326,47 @@ export default function ScanXerafy() {
       });
 
       const updateResult = await update.json().catch(() => ({}));
+
       if (!update.ok) {
         throw new Error(
-          `Tag fisik sudah berubah, tetapi database gagal diperbarui: ${updateResult.message || 'Kesalahan server'}`
+          `Tag fisik berhasil ditulis, tetapi database gagal diperbarui: ${
+            updateResult.message || 'Kesalahan server'
+          }`
         );
       }
 
-      setUpdatedRFID(prev => ({ ...prev, [id]: epc }));
+      setUpdatedRFID(prev => ({
+        ...prev,
+        [id]: epc,
+      }));
+
+      setLastScanned(epc);
+
       await fetchData();
+
       setWriteMessage(`WRITE berhasil! EPC baru: ${epc}`);
-      console.log('[WRITE] Berhasil:', { oldEPC, newEPC: epc, verified });
+
+      console.log('[WRITE] Berhasil:', {
+        id,
+        oldEPC,
+        newEPC: epc,
+      });
+
     } catch (error) {
       console.error('[WRITE] Error:', error);
+
       setWriteMessage(
-        acknowledged
-          ? `${error.message} ACK sudah diterima. Jangan WRITE ulang sebelum memeriksa tag dan database.`
-          : error.message || 'WRITE gagal.'
+        physicalVerified
+          ? `Tag berhasil ditulis, tetapi database bermasalah: ${error.message}`
+          : error.message || 'WRITE belum berhasil.'
       );
+
     } finally {
       setWritingRFID(false);
       checkReader();
     }
   };
 
-  // Ambil data saat halaman dibuka dan refresh setiap 5 detik
   useEffect(() => {
     fetchData();
     checkReader();
@@ -300,8 +385,28 @@ export default function ScanXerafy() {
 
       <div style={s.reload}>
         <span>Last Reload: {time(lastReload)}</span>
-        <button style={{ ...btn, width: 34, padding: 0 }} disabled={loading} onClick={() => { fetchData(); checkReader(); }}>
-          <i className="ti ti-refresh" />
+        <button
+          onClick={() => {
+            fetchData();
+            checkReader();
+          }}
+          disabled={loading}
+          style={{
+            border: 'none',
+            background: '#f1f5f9',
+            color: '#234F9A',
+            borderRadius: 5,
+            padding: '7px 11px',
+            fontSize: 10,
+            cursor: loading ? 'not-allowed' : 'pointer',
+            opacity: loading ? 0.6 : 1,
+          }}
+        >
+          <i
+            className={`ti ${loading ? 'ti-loader' : 'ti-refresh'}`}
+            style={{ marginRight: 6 }}
+          />
+          {loading ? 'Loading...' : 'Refresh'}
         </button>
       </div>
 
@@ -365,7 +470,7 @@ export default function ScanXerafy() {
             alert(error.message);
           }
         }}>
-          Cek Info Reader
+          <i className="ti ti-info-circle" /> Cek Info Reader
         </button>
 
         <div style={s.summary}>
@@ -395,7 +500,7 @@ export default function ScanXerafy() {
           <table style={s.table}>
             <thead>
               <tr style={{ background: '#eaf0f7' }}>
-                {['Pilih', 'No', 'RFID Sementara', 'RFID Final', 'Waktu Scan', 'Waktu Pairing', 'Status Pairing'].map(x =>
+                {['Pilih', 'No', 'RFID Sementara', 'Waktu Scan', 'Waktu Pairing', 'Status Pairing'].map(x =>
                   <th key={x} style={s.head}>{x}</th>
                 )}
               </tr>
@@ -403,7 +508,7 @@ export default function ScanXerafy() {
             <tbody>
               {!data.length ? (
                 <tr>
-                  <td colSpan={7} style={s.empty}>
+                  <td colSpan={6} style={s.empty}>
                     {loading ? 'Memuat data...' : 'Belum ada Xerafy yang dipindai'}
                   </td>
                 </tr>
@@ -424,7 +529,6 @@ export default function ScanXerafy() {
                     </td>
                     <td style={s.cell}>{index + 1}</td>
                     <td style={s.cell}>{updatedRFID[item.id] || item.rfid || '-'}</td>
-                    <td style={s.cell}>{final || '-'}</td>
                     <td style={s.cell}>{time(item.scanned_at || item.scan_time || item.created_at)}</td>
                     <td style={s.cell}>{time(item.paired_at || item.pairing_at || item.waktu_pairing || item.tanggal_keluar)}</td>
                     <td style={{ ...s.cell, color: paired ? '#2e7d32' : '#9a7600', fontWeight: 600 }}>
@@ -439,7 +543,7 @@ export default function ScanXerafy() {
 
         <div style={s.info}>
           Waktu Scan tercatat saat Xerafy dipindai. Waktu Pairing tercatat saat
-          Xerafy dipasangkan dengan RFID final. Data diperbarui otomatis setiap 5 detik.
+          Xerafy dipasangkan dengan RFID final.
         </div>
       </div>
 
@@ -470,7 +574,8 @@ export default function ScanXerafy() {
               <div style={{
                 ...s.message,
                 color: writeMessage.startsWith('WRITE berhasil') ? '#2e7d32' :
-                  writeMessage.startsWith('Mengirim') ? '#234F9A' : '#c62828',
+                  (writeMessage.startsWith('Mengirim') ||
+                   writeMessage.startsWith('Memverifikasi')) ? '#234F9A' : '#c62828',
               }}>
                 {writeMessage}
               </div>

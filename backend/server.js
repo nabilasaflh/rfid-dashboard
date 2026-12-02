@@ -41,6 +41,29 @@ async function createTables() {
     )
   `);
 
+  // Pastikan kolom pairing RFID Sticker tersedia
+const stickerStockColumns = [
+  ['status', "VARCHAR(50) NOT NULL DEFAULT 'AVAILABLE'"],
+  ['tanggal_keluar', 'DATETIME NULL']
+];
+
+for (const [column, definition] of stickerStockColumns) {
+  const [exists] = await db.query(`
+    SELECT COLUMN_NAME
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'stok_sticker'
+      AND COLUMN_NAME = ?
+  `, [column]);
+
+  if (!exists.length) {
+    await db.query(`
+      ALTER TABLE stok_sticker
+      ADD COLUMN ${column} ${definition}
+    `);
+  }
+}
+
   await db.query(`
     CREATE TABLE IF NOT EXISTS rfid_data (
       id INT AUTO_INCREMENT PRIMARY KEY,
@@ -130,6 +153,35 @@ async function createTables() {
       tanggal_keluar DATETIME NULL
     )
   `);
+
+  await db.query(`
+  CREATE TABLE IF NOT EXISTS rfid_tag_pairings (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    vehicle_id INT NOT NULL,
+    stock_tag_id INT NOT NULL,
+    rfid VARCHAR(255) NOT NULL,
+    paired_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    copied_at DATETIME NULL,
+    UNIQUE KEY unique_stock_tag (stock_tag_id),
+    UNIQUE KEY unique_vehicle_rfid (vehicle_id, rfid),
+    INDEX idx_vehicle (vehicle_id)
+  )
+`);
+
+const [pairingColumns] = await db.query(`
+  SELECT COLUMN_NAME
+  FROM INFORMATION_SCHEMA.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'rfid_tag_pairings'
+    AND COLUMN_NAME = 'printed_at'
+`);
+
+if (!pairingColumns.length) {
+  await db.query(`
+    ALTER TABLE rfid_tag_pairings
+    ADD COLUMN printed_at DATETIME NULL
+  `);
+}
 
   await db.query(`
   ALTER TABLE stok_xerafy_tag
@@ -305,20 +357,39 @@ app.post('/api/rfid/mark-printed', async (req, res) => {
     const { ids } = req.body;
 
     if (!Array.isArray(ids) || !ids.length) {
-      return res.status(400).json({ message: 'Tidak ada RFID yang dipilih' });
+      return res.status(400).json({
+        message: 'Tidak ada RFID yang dipilih'
+      });
     }
 
-    const placeholders = ids.map(() => '?').join(',');
+    const validIds = [...new Set(
+      ids.map(Number).filter(id =>
+        Number.isInteger(id) && id > 0
+      )
+    )];
 
-    await db.query(`
-      UPDATE rfid_data
-      SET printed_at = NOW()
+    if (!validIds.length) {
+      return res.status(400).json({
+        message: 'ID pairing tidak valid'
+      });
+    }
+
+    const placeholders = validIds.map(() => '?').join(',');
+
+    const [result] = await db.query(`
+      UPDATE rfid_tag_pairings
+      SET printed_at = COALESCE(printed_at, NOW())
       WHERE id IN (${placeholders})
-    `, ids);
+    `, validIds);
 
-    res.json({ message: 'RFID berhasil ditandai sebagai printed' });
+    res.json({
+      message: 'RFID berhasil ditandai sebagai printed',
+      updated: result.affectedRows
+    });
+
   } catch (error) {
     console.error('ERROR MARK PRINTED:', error);
+
     res.status(500).json({
       message: 'Gagal menandai RFID sebagai printed',
       error: error.message
@@ -337,8 +408,8 @@ async function syncRFIDData() {
 
   try {
     response = await fetch(apiUrl, {
-      signal: AbortSignal.timeout(10000)
-    });
+  signal: AbortSignal.timeout(30000)
+});
   } catch (error) {
     throw new Error(
       error.name === 'TimeoutError' || error.name === 'AbortError'
@@ -362,19 +433,28 @@ async function syncRFIDData() {
 
   for (const item of apiData) {
     const isXerafy = item.ktgr === 'Xerafy - Baru';
+const isSticker = String(item.ktgr || '').trim().toUpperCase() === 'RFID STICKER';
+const lookupByDocument = isXerafy || isSticker;
 
     const [existing] = await db.query(
-      isXerafy
-        ? `SELECT * FROM rfid_data
-           WHERE doc_no = ? AND seq = ?
-           ORDER BY id ASC LIMIT 1`
-        : `SELECT * FROM rfid_data
-           WHERE doc_no = ? AND seq = ? AND rfid = ?
-           LIMIT 1`,
-      isXerafy
-        ? [item.doc_no, item.seq]
-        : [item.doc_no, item.seq, item.rfid]
-    );
+  lookupByDocument
+    ? `
+      SELECT *
+      FROM rfid_data
+      WHERE doc_no = ? AND seq = ?
+      ORDER BY id ASC
+      LIMIT 1
+    `
+    : `
+      SELECT *
+      FROM rfid_data
+      WHERE doc_no = ? AND seq = ? AND rfid = ?
+      LIMIT 1
+    `,
+  lookupByDocument
+    ? [item.doc_no, item.seq]
+    : [item.doc_no, item.seq, item.rfid]
+);
 
     if (existing.length) {
       const old = existing[0];
@@ -569,98 +649,67 @@ app.post('/api/rfid/pair', async (req, res) => {
   const connection = await db.getConnection();
 
   try {
-    const { doc_no, rfid, xerafy_rfid } = req.body;
-    const xerafyRFID = String(xerafy_rfid || rfid || '').trim();
+    const { doc_no, vehicle_id, xerafy_rfid, rfid } = req.body;
+    const vehicleId = Number(vehicle_id);
+    const scannedRFID = String(xerafy_rfid || rfid || '').trim();
 
-    if (!doc_no || !xerafyRFID) {
+    if (!doc_no || !Number.isInteger(vehicleId) || vehicleId <= 0 || !scannedRFID) {
       return res.status(400).json({
-        message: 'doc_no dan RFID Xerafy wajib diisi'
+        message: 'ID kendaraan, doc_no, dan RFID wajib diisi'
       });
     }
 
     await connection.beginTransaction();
 
-    const [tags] = await connection.query(`
-      SELECT * FROM stok_xerafy_tag
-      WHERE rfid = ? LIMIT 1 FOR UPDATE
-    `, [xerafyRFID]);
-
-    if (!tags.length) {
-      await connection.rollback();
-      return res.status(404).json({
-        message: 'RFID Xerafy tidak ditemukan di hasil scan'
-      });
-    }
-
-    const tag = tags[0];
-
-    if (tag.status === 'USED') {
-      await connection.rollback();
-      return res.status(409).json({
-        message: 'Xerafy tersebut sudah digunakan'
-      });
-    }
-
     const [vehicles] = await connection.query(`
-      SELECT * FROM rfid_data
-      WHERE doc_no = ?
-      ORDER BY CAST(NULLIF(seq, '') AS UNSIGNED) ASC, id ASC
-      LIMIT 1 FOR UPDATE
-    `, [doc_no]);
+      SELECT *
+      FROM rfid_data
+      WHERE id = ? AND doc_no = ?
+      LIMIT 1
+      FOR UPDATE
+    `, [vehicleId, doc_no]);
 
     if (!vehicles.length) {
       await connection.rollback();
       return res.status(404).json({
-        message: 'Data kendaraan dengan doc_no tersebut tidak ditemukan'
+        message: 'Data kendaraan tidak ditemukan'
       });
     }
 
     const vehicle = vehicles[0];
 
-    if (!vehicle.nopol) {
-      await connection.rollback();
-      return res.status(400).json({
-        message: 'No Pol kendaraan belum tersedia'
-      });
-    }
-
-    const finalRFID = Buffer
-      .from(String(vehicle.nopol).trim(), 'utf8')
-      .toString('hex')
-      .toUpperCase();
-
-    const [duplicate] = await connection.query(`
-      SELECT id FROM rfid_data
-      WHERE rfid = ? AND id <> ?
+    const [tags] = await connection.query(`
+      SELECT *
+      FROM stok_xerafy_tag
+      WHERE rfid = ?
       LIMIT 1
-    `, [finalRFID, vehicle.id]);
+      FOR UPDATE
+    `, [scannedRFID]);
 
-    if (duplicate.length) {
+    if (!tags.length || tags[0].status !== 'AVAILABLE') {
       await connection.rollback();
       return res.status(409).json({
-        message: 'RFID hasil konversi No Pol sudah digunakan'
+        message: 'RFID tidak ditemukan atau sudah digunakan'
       });
     }
 
-    await connection.query(
-      'UPDATE rfid_data SET rfid = ? WHERE id = ?',
-      [finalRFID, vehicle.id]
-    );
+    const tag = tags[0];
 
     await connection.query(`
-      INSERT INTO rfid_status (doc_no, rfid, status)
-      VALUES (?, ?, 'PAIRED')
-      ON DUPLICATE KEY UPDATE
-        rfid = VALUES(rfid),
-        status = 'PAIRED'
-    `, [doc_no, finalRFID]);
+      INSERT INTO rfid_tag_pairings
+        (vehicle_id, stock_tag_id, rfid)
+      VALUES (?, ?, ?)
+    `, [vehicle.id, tag.id, scannedRFID]);
 
     await connection.query(`
       UPDATE stok_xerafy_tag
-      SET status = 'USED', final_rfid = ?, nopol = ?,
-          doc_no = ?, tanggal_keluar = NOW()
+      SET status = 'USED',
+          final_rfid = ?,
+          nopol = ?,
+          doc_no = ?,
+          tanggal_keluar = NOW()
       WHERE id = ?
-    `, [finalRFID, vehicle.nopol, doc_no, tag.id]);
+    `, [scannedRFID, vehicle.nopol, doc_no, tag.id]);
 
     await connection.query(`
       UPDATE stok_xerafy
@@ -671,23 +720,23 @@ app.post('/api/rfid/pair', async (req, res) => {
     await connection.commit();
 
     res.json({
-      message: 'Xerafy berhasil dipasangkan',
+      message: 'RFID berhasil dipasangkan',
       data: {
+        vehicle_id: vehicle.id,
         doc_no,
-        xerafy_rfid: xerafyRFID,
-        nopol: vehicle.nopol,
-        rfid: finalRFID,
-        final_rfid: finalRFID,
-        tanggal_keluar: new Date(),
+        rfid: scannedRFID,
+        number_order: tag.number_order,
         status: 'USED'
       }
     });
+
   } catch (error) {
     try {
       await connection.rollback();
     } catch {}
 
     console.error('ERROR PAIR RFID:', error);
+
     res.status(500).json({
       message: 'Gagal melakukan pairing RFID',
       error: error.message
@@ -728,30 +777,131 @@ app.get('/api/xerafy-request', async (req, res) => {
     try {
       await syncRFIDData();
     } catch (error) {
-      console.warn('AUTO SYNC XERAFY REQUEST GAGAL:', error.message);
+      console.warn(
+        'AUTO SYNC XERAFY REQUEST GAGAL:',
+        error.message
+      );
     }
 
     const [rows] = await db.query(`
-      SELECT r.*,
-        COALESCE(s.status, 'UNPAIRED') AS process_status,
-        (
-          SELECT t.number_order
-          FROM stok_xerafy_tag t
-          WHERE t.doc_no = r.doc_no AND t.status = 'USED'
-          ORDER BY t.number_order ASC LIMIT 1
-        ) AS number_order
-      FROM rfid_data r
-      LEFT JOIN rfid_status s
-        ON r.doc_no = s.doc_no AND r.rfid = s.rfid
-      WHERE r.ktgr = 'Xerafy - Baru'
-      ORDER BY r.id ASC
+      SELECT *
+      FROM rfid_data
+      WHERE ktgr = 'Xerafy - Baru'
+      ORDER BY id ASC
     `);
 
-    res.json(rows);
+    const [pairings] = await db.query(`
+      SELECT
+        p.id,
+        p.vehicle_id,
+        p.rfid,
+        p.paired_at,
+        p.printed_at,
+        p.copied_at,
+        t.number_order
+      FROM rfid_tag_pairings p
+      JOIN stok_xerafy_tag t
+        ON t.id = p.stock_tag_id
+      ORDER BY t.number_order ASC
+    `);
+
+    const pairingMap = {};
+
+    for (const item of pairings) {
+      if (!pairingMap[item.vehicle_id]) {
+        pairingMap[item.vehicle_id] = {
+          paired_rfids: [],
+          paired_count: 0,
+          printed_count: 0,
+          copied_count: 0,
+          number_order: null
+        };
+      }
+
+      const group = pairingMap[item.vehicle_id];
+
+      group.paired_rfids.push({
+        id: item.id,
+        rfid: item.rfid,
+        number_order: item.number_order,
+        printed: item.printed_at !== null,
+        printed_at: item.printed_at,
+        copied: item.copied_at !== null,
+        copied_at: item.copied_at
+      });
+
+      group.paired_count++;
+
+      if (item.printed_at !== null) {
+        group.printed_count++;
+      }
+
+      if (item.copied_at !== null) {
+        group.copied_count++;
+      }
+
+      if (
+        group.number_order === null ||
+        Number(item.number_order) < Number(group.number_order)
+      ) {
+        group.number_order = item.number_order;
+      }
+    }
+
+    const result = rows.map(row => {
+      const paired = pairingMap[row.id] || {
+        paired_rfids: [],
+        paired_count: 0,
+        printed_count: 0,
+        copied_count: 0,
+        number_order: null
+      };
+
+      return {
+        ...row,
+        ...paired
+      };
+    });
+
+    res.json(result);
+
   } catch (error) {
     console.error('ERROR XERAFY REQUEST:', error);
+
     res.status(500).json({
-      message: 'Gagal mengambil data Xerafy Request',
+      message: 'Gagal mengambil data Xerafy',
+      error: error.message
+    });
+  }
+});
+
+app.post('/api/rfid/verify', async (req, res) => {
+  try {
+    const { vehicle_id, rfid } = req.body;
+
+    if (!vehicle_id || !rfid) {
+      return res.status(400).json({
+        message: 'ID kendaraan dan RFID wajib diisi'
+      });
+    }
+
+    const [result] = await db.query(`
+      UPDATE rfid_tag_pairings
+      SET copied_at = COALESCE(copied_at, NOW())
+      WHERE vehicle_id = ? AND rfid = ?
+    `, [vehicle_id, rfid]);
+
+    if (!result.affectedRows) {
+      return res.status(404).json({
+        message: 'Data pairing RFID tidak ditemukan'
+      });
+    }
+
+    res.json({ message: 'RFID berhasil diverifikasi' });
+  } catch (error) {
+    console.error('ERROR VERIFY RFID:', error);
+    res.status(500).json({
+      message: 'Gagal memverifikasi RFID',
       error: error.message
     });
   }
@@ -781,6 +931,58 @@ app.get('/api/sticker-request', async (req, res) => {
   }
 });
 
+// Detail RFID Sticker untuk akses melalui QR Code
+app.get('/api/sticker/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        message: 'ID stiker tidak valid'
+      });
+    }
+
+    const [rows] = await db.query(`
+      SELECT
+        id,
+        loct_name,
+        doc_no,
+        ktgr,
+        trnp,
+        tgl,
+        nopol,
+        merk,
+        jenis,
+        warna,
+        thn,
+        ton,
+        seq,
+        jml_tag,
+        loct,
+        amount
+      FROM rfid_data
+      WHERE id = ?
+        AND UPPER(ktgr) = 'RFID STICKER'
+      LIMIT 1
+    `, [id]);
+
+    if (!rows.length) {
+      return res.status(404).json({
+        message: 'Data stiker tidak ditemukan'
+      });
+    }
+
+    res.json(rows[0]);
+
+  } catch (error) {
+    console.error('ERROR DETAIL STICKER:', error);
+
+    res.status(500).json({
+      message: 'Gagal mengambil detail stiker'
+    });
+  }
+});
+
 app.post('/api/sticker/scan', async (req, res) => {
   try {
     const { id, rfid } = req.body;
@@ -802,9 +1004,15 @@ app.post('/api/sticker/scan', async (req, res) => {
     }
 
     const [duplicate] = await db.query(`
-      SELECT id FROM rfid_data
-      WHERE rfid = ? AND id <> ?
-      LIMIT 1
+      SELECT id
+FROM rfid_data
+WHERE rfid = ?
+AND id <> ?
+AND (
+  UPPER(TRIM(ktgr)) <> 'RFID STICKER'
+  OR sticker_status IN ('PROCESSED', 'COMPLETE')
+)
+LIMIT 1
     `, [rfid, id]);
 
     if (duplicate.length) {
@@ -832,21 +1040,32 @@ app.post('/api/sticker/scan', async (req, res) => {
   }
 });
 
+
 app.post('/api/sticker/submit', async (req, res) => {
+  const connection = await db.getConnection();
+
   try {
     const { id } = req.body;
 
     if (!id) {
-      return res.status(400).json({ message: 'ID wajib diisi' });
+      return res.status(400).json({
+        message: 'ID wajib diisi'
+      });
     }
 
-    const [rows] = await db.query(`
-      SELECT * FROM rfid_data
-      WHERE id = ? AND UPPER(ktgr) = 'RFID STICKER'
+    await connection.beginTransaction();
+
+    const [rows] = await connection.query(`
+      SELECT *
+      FROM rfid_data
+      WHERE id = ?
+        AND UPPER(ktgr) = 'RFID STICKER'
       LIMIT 1
+      FOR UPDATE
     `, [id]);
 
     if (!rows.length) {
+      await connection.rollback();
       return res.status(404).json({
         message: 'Data RFID Sticker tidak ditemukan'
       });
@@ -855,39 +1074,90 @@ app.post('/api/sticker/submit', async (req, res) => {
     const data = rows[0];
 
     if (!data.scanned_rfid) {
-      return res.status(400).json({ message: 'RFID belum discan' });
+      await connection.rollback();
+      return res.status(400).json({
+        message: 'RFID belum discan'
+      });
     }
 
-    const [duplicate] = await db.query(`
-      SELECT id FROM rfid_data
+    const [duplicate] = await connection.query(`
+      SELECT id
+      FROM rfid_data
       WHERE rfid = ? AND id <> ?
       LIMIT 1
     `, [data.scanned_rfid, id]);
 
     if (duplicate.length) {
+      await connection.rollback();
       return res.status(409).json({
         message: 'RFID sudah digunakan pada kendaraan lain'
       });
     }
 
-    await db.query(`
+    const [stickers] = await connection.query(`
+      SELECT id, status
+      FROM stok_sticker
+      WHERE UPPER(rfid) = UPPER(?)
+      LIMIT 1
+      FOR UPDATE
+    `, [data.scanned_rfid]);
+
+    if (!stickers.length) {
+      await connection.rollback();
+      return res.status(404).json({
+        message: 'RFID Sticker tidak ditemukan di stok'
+      });
+    }
+
+    if (stickers[0].status === 'USED') {
+      await connection.rollback();
+      return res.status(409).json({
+        message: 'RFID Sticker sudah digunakan'
+      });
+    }
+
+    await connection.query(`
       UPDATE rfid_data
-      SET rfid = scanned_rfid, sticker_status = 'PROCESSED'
+      SET rfid = scanned_rfid,
+          sticker_status = 'PROCESSED'
       WHERE id = ?
     `, [id]);
 
+    await connection.query(`
+      UPDATE stok_sticker
+      SET status = 'USED',
+          tanggal_keluar = NOW()
+      WHERE id = ?
+    `, [stickers[0].id]);
+
+    await connection.commit();
+
     res.json({
-      message: 'RFID berhasil didaftarkan',
-      data: { id, rfid: data.scanned_rfid, status: 'PROCESSED' }
+      message: 'RFID Sticker berhasil dipasangkan',
+      data: {
+        id,
+        rfid: data.scanned_rfid,
+        status: 'USED',
+        tanggal_keluar: new Date()
+      }
     });
+
   } catch (error) {
+    try {
+      await connection.rollback();
+    } catch {}
+
     console.error('ERROR STICKER SUBMIT:', error);
+
     res.status(500).json({
-      message: 'Gagal submit RFID',
+      message: 'Gagal melakukan pairing RFID Sticker',
       error: error.message
     });
+  } finally {
+    connection.release();
   }
 });
+
 
 app.post('/api/sticker/copy', async (req, res) => {
   try {
@@ -898,9 +1168,15 @@ app.post('/api/sticker/copy', async (req, res) => {
     }
 
     const [rows] = await db.query(`
-      SELECT * FROM rfid_data
-      WHERE id = ? AND UPPER(ktgr) = 'RFID STICKER'
-      LIMIT 1
+      SELECT id
+FROM rfid_data
+WHERE rfid = ?
+AND id <> ?
+AND (
+  UPPER(TRIM(ktgr)) <> 'RFID STICKER'
+  OR sticker_status IN ('PROCESSED', 'COMPLETE')
+)
+LIMIT 1
     `, [id]);
 
     if (!rows.length) {
@@ -948,49 +1224,118 @@ app.get('/api/stok-xerafy', async (req, res) => {
   }
 });
 
-app.put('/api/stok-xerafy', async (req, res) => {
-  try {
-    const jumlah = Number(req.body.jumlah_stok);
 
-    if (!Number.isInteger(jumlah) || jumlah < 0) {
-      return res.status(400).json({ message: 'Jumlah stok tidak valid' });
+app.put('/api/stok-xerafy', async (req, res) => {
+  let connection;
+
+  try {
+    const { action } = req.body;
+    const amount = Number(req.body.amount);
+
+    if (
+      !['add', 'subtract', 'set'].includes(action) ||
+      !Number.isInteger(amount) ||
+      amount < 0 ||
+      (action !== 'set' && amount === 0)
+    ) {
+      return res.status(400).json({
+        message: 'Aksi atau jumlah stok tidak valid.'
+      });
     }
 
-    await db.query(
-      'UPDATE stok_xerafy SET jumlah_stok = ? WHERE id = 1',
-      [jumlah]
-    );
+    connection = await db.getConnection();
+    await connection.beginTransaction();
 
-    res.json({ message: 'Stok Xerafy berhasil diperbarui' });
+    const [rows] = await connection.query(`
+      SELECT jumlah_stok
+      FROM stok_xerafy
+      WHERE id = 1
+      FOR UPDATE
+    `);
+
+    if (!rows.length) {
+      await connection.rollback();
+
+      return res.status(404).json({
+        message: 'Data stok Xerafy tidak ditemukan.'
+      });
+    }
+
+    const current = Number(rows[0].jumlah_stok) || 0;
+
+    let next = current;
+
+    if (action === 'add') next = current + amount;
+    if (action === 'subtract') next = current - amount;
+    if (action === 'set') next = amount;
+
+    if (next < 0) {
+      await connection.rollback();
+
+      return res.status(400).json({
+        message: 'Stok tidak mencukupi untuk dikurangi.'
+      });
+    }
+
+    await connection.query(`
+      UPDATE stok_xerafy
+      SET jumlah_stok = ?
+      WHERE id = 1
+    `, [next]);
+
+    await connection.commit();
+
+    res.json({
+      message: 'Stok berhasil diperbarui.',
+      jumlah_stok: next
+    });
+
   } catch (error) {
+    try {
+      await connection?.rollback();
+    } catch {}
+
     console.error('ERROR UPDATE STOK XERAFY:', error);
+
     res.status(500).json({
-      message: 'Gagal memperbarui stok Xerafy',
+      message: 'Gagal memperbarui stok Xerafy.',
       error: error.message
     });
+  } finally {
+    connection?.release();
   }
 });
+
+
 
 app.get('/api/stok-sticker', async (req, res) => {
   try {
     const [rows] = await db.query(`
-      SELECT id, number_order, rfid, created_at
+      SELECT id, number_order, rfid, created_at,
+             status, tanggal_keluar
       FROM stok_sticker
       ORDER BY number_order ASC
     `);
 
+    const available = rows.filter(
+      item => item.status === 'AVAILABLE'
+    ).length;
+
     res.json({
       data: rows,
+      jumlah_stok: available,
       updated_at: rows.at(-1)?.created_at || null
     });
   } catch (error) {
     console.error('ERROR GET STOK STICKER:', error);
+
     res.status(500).json({
       message: 'Gagal mengambil stok RFID Sticker',
       error: error.message
     });
   }
 });
+
 
 app.post('/api/stok-sticker', async (req, res) => {
   try {
@@ -1028,7 +1373,7 @@ app.post('/api/stok-sticker', async (req, res) => {
       await db.query(`
         INSERT INTO stok_sticker (number_order, rfid)
         VALUES (?, ?)
-      `, [Number(item.number_order), item.rfid]);
+      `, [Number(item.number_order), isSticker ? null : item.rfid]);
     }
 
     res.json({
@@ -1070,6 +1415,31 @@ app.put('/api/stok-sticker/:id', async (req, res) => {
       SET number_order = ?
       WHERE id = ?
     `, [number, id]);
+
+
+  //tanggal keluar
+  const stickerStockColumns = [
+    ['status', "VARCHAR(50) NOT NULL DEFAULT 'AVAILABLE'"],
+    ['tanggal_keluar', 'DATETIME NULL']
+  ];
+
+  for (const [column, definition] of stickerStockColumns) {
+    const [exists] = await db.query(`
+      SELECT COLUMN_NAME
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'stok_sticker'
+        AND COLUMN_NAME = ?
+    `, [column]);
+
+    if (!exists.length) {
+      await db.query(`
+        ALTER TABLE stok_sticker
+        ADD COLUMN ${column} ${definition}
+      `);
+    }
+  }
+
 
     if (!result.affectedRows) {
       return res.status(404).json({
@@ -1173,26 +1543,39 @@ app.post('/api/scan-xerafy', async (req, res) => {
   }
 });
 
+// Validasi EPC tujuan sebelum WRITE ke tag fisik
 app.post('/api/scan-xerafy/validate-rfid', async (req, res) => {
   try {
     const id = Number(req.body.id);
-    const rfid = String(req.body.rfid || '').trim().toUpperCase();
+    const rfid = String(req.body.rfid || '')
+      .trim()
+      .toUpperCase();
 
     if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ message: 'ID Xerafy tidak valid' });
+      return res.status(400).json({
+        message: 'ID Xerafy tidak valid'
+      });
     }
 
     if (!/^(?:[0-9A-F]{4}){1,31}$/.test(rfid)) {
-      return res.status(400).json({ message: 'Format EPC tidak valid' });
+      return res.status(400).json({
+        message: 'Format EPC tidak valid'
+      });
     }
 
+    // Pastikan data yang dipilih masih tersedia
     const [rows] = await db.query(
-      'SELECT id, status FROM stok_xerafy_tag WHERE id = ? LIMIT 1',
+      `SELECT id, status
+       FROM stok_xerafy_tag
+       WHERE id = ?
+       LIMIT 1`,
       [id]
     );
 
     if (!rows.length) {
-      return res.status(404).json({ message: 'Data Xerafy tidak ditemukan' });
+      return res.status(404).json({
+        message: 'Data Xerafy tidak ditemukan'
+      });
     }
 
     if (rows[0].status !== 'AVAILABLE') {
@@ -1201,25 +1584,33 @@ app.post('/api/scan-xerafy/validate-rfid', async (req, res) => {
       });
     }
 
+    // Cek apakah EPC tujuan sudah dipakai oleh data lain
     const [duplicate] = await db.query(
-      `SELECT id FROM stok_xerafy_tag
-       WHERE UPPER(rfid) = ? AND id <> ? LIMIT 1`,
+      `SELECT id
+       FROM stok_xerafy_tag
+       WHERE UPPER(rfid) = ?
+         AND id <> ?
+       LIMIT 1`,
       [rfid, id]
     );
 
     if (duplicate.length) {
       return res.status(409).json({
-        message: 'EPC baru sudah digunakan oleh tag lain',
-        id: duplicate[0].id
+        message: 'EPC baru sudah digunakan oleh tag lain'
       });
     }
 
-    res.json({ valid: true, id, rfid });
+    return res.json({
+      valid: true,
+      id,
+      rfid
+    });
 
   } catch (error) {
-    console.error('ERROR VALIDASI EPC XERAFY:', error);
-    res.status(500).json({
-      message: 'Gagal memvalidasi EPC Xerafy',
+    console.error('[XERAFY] Validasi EPC gagal:', error);
+
+    return res.status(500).json({
+      message: 'Gagal memvalidasi EPC',
       error: error.message
     });
   }

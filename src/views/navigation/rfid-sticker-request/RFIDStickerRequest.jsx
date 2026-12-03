@@ -263,27 +263,39 @@ export default function RFIDStickerRequest() {
     }
   };
 
-  const copyRFID = async row => {
-    const rfid = row.scanned_rfid || row.rfid;
-    if (!rfid) return alert('RFID belum discan.');
+  
+const copyRFID = async row => {
+  const rfid = row.scanned_rfid || row.rfid;
+  if (!rfid) return alert('RFID belum discan.');
 
-    try {
-      await navigator.clipboard.writeText(rfid);
+  try {
+    // Salin RFID ke clipboard.
+    await navigator.clipboard.writeText(rfid);
 
-      const res = await fetch(`${API}/api/sticker/copy`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: row.id })
-      });
-
-      const json = await res.json();
-      if (!res.ok) throw Error(json.message || 'Gagal copy RFID.');
-
-      await fetchData();
-    } catch (error) {
-      alert(error.message);
+    // Jika sudah Complete, cukup salin tanpa update status lagi.
+    if (isComplete(row)) {
+      return;
     }
-  };
+
+    // Update status hanya jika belum Complete.
+    const res = await fetch(`${API}/api/sticker/copy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: row.id })
+    });
+
+    const json = await res.json();
+    if (!res.ok) {
+      throw Error(json.message || 'Gagal memperbarui status RFID.');
+    }
+
+    await fetchData();
+  } catch (error) {
+    console.error('Copy RFID error:', error);
+    alert(error.message || 'Gagal menyalin RFID.');
+  }
+};
+
 
   const print = async items => {
     const rows = items.flatMap(x => x.rows);
@@ -562,14 +574,19 @@ export default function RFIDStickerRequest() {
                             {rfid}
                           </span>
 
-                          <button
-                            onClick={() => copyRFID(row)}
-                            style={{ ...button, padding: '2px 4px', fontSize: 8 }}
-                            title="Copy RFID"
-                          >
-                            <i className="ti ti-copy" />
-                          </button>
-                        </div>
+                          
+                        <button
+                          onClick={() => copyRFID(row)}
+                          style={{
+                            ...button,
+                            padding: '2px 4px',
+                            fontSize: 8
+                          }}
+                          title={isComplete(row) ? 'RFID sudah dicopy' : 'Copy RFID'}
+                        >
+                          <i className="ti ti-copy" />
+                        </button>
+                      </div>
                       );
                     })}
                     {!group.rows.some(row => row.scanned_rfid || row.rfid) && '-'}

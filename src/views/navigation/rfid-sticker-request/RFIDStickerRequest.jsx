@@ -263,39 +263,6 @@ export default function RFIDStickerRequest() {
     }
   };
 
-  
-const copyRFID = async row => {
-  const rfid = row.scanned_rfid || row.rfid;
-  if (!rfid) return alert('RFID belum discan.');
-
-  try {
-    // Salin RFID ke clipboard.
-    await navigator.clipboard.writeText(rfid);
-
-    // Jika sudah Complete, cukup salin tanpa update status lagi.
-    if (isComplete(row)) {
-      return;
-    }
-
-    // Update status hanya jika belum Complete.
-    const res = await fetch(`${API}/api/sticker/copy`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: row.id })
-    });
-
-    const json = await res.json();
-    if (!res.ok) {
-      throw Error(json.message || 'Gagal memperbarui status RFID.');
-    }
-
-    await fetchData();
-  } catch (error) {
-    console.error('Copy RFID error:', error);
-    alert(error.message || 'Gagal menyalin RFID.');
-  }
-};
-
 
   const print = async items => {
     const rows = items.flatMap(x => x.rows);
@@ -567,25 +534,10 @@ const copyRFID = async row => {
                           alignItems: 'center',
                           gap: 2
                         }}>
-                          <span style={{
-                            textDecoration: isComplete(row) ? 'line-through' : 'none',
-                            overflowWrap: 'anywhere'
-                          }}>
+                          <span style={{ overflowWrap: 'anywhere' }}>
                             {rfid}
                           </span>
 
-                          
-                        <button
-                          onClick={() => copyRFID(row)}
-                          style={{
-                            ...button,
-                            padding: '2px 4px',
-                            fontSize: 8
-                          }}
-                          title={isComplete(row) ? 'RFID sudah dicopy' : 'Copy RFID'}
-                        >
-                          <i className="ti ti-copy" />
-                        </button>
                       </div>
                       );
                     })}

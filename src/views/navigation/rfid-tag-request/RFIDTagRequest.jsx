@@ -139,13 +139,6 @@ export default function RFIDTagRequest() {
   const [checking, setChecking] = useState(null);
   const [lastReload, setLastReload] = useState(null);
 
-  const [copiedRFID, setCopiedRFID] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('copiedRFID') || '{}');
-    } catch {
-      return {};
-    }
-  });
 
   const fetchData = async () => {
     try {
@@ -193,32 +186,6 @@ export default function RFIDTagRequest() {
     fetchData();
   }, []);
 
-  const copyRFID = async (vehicleId, rfid) => {
-    if (!rfid) return;
-
-    try {
-      await navigator.clipboard.writeText(rfid);
-
-      const res = await fetch(`${API}/api/rfid/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          vehicle_id: vehicleId,
-          rfid
-        })
-      });
-
-      const json = await res.json();
-
-      if (!res.ok) {
-        throw Error(json.message || 'Gagal memverifikasi RFID');
-      }
-
-      await fetchData();
-    } catch (error) {
-      alert(error.message);
-    }
-  };
 
   const requests = Object.values(data.reduce((a, row) => {
     const key = `${row.doc_no}-${row.seq}`;
@@ -662,41 +629,28 @@ export default function RFIDTagRequest() {
                   </span>
                 </td>
 
+                
                 <td style={cell}>
-                  {x.paired_rfids.length === 0 ? '-' :
-                    x.paired_rfids.map((item, index) => (
+                  {x.status === 'UNPAIRED' ? '-' : x.rows.map(r => {
+                    const rfid = r.scanned_rfid || r.rfid;
+
+                    return rfid && (
                       <div
-                        key={`${item.rfid}-${index}`}
+                        key={r.id}
                         style={{
                           display: 'flex',
                           justifyContent: 'center',
-                          alignItems: 'center',
-                          gap: 3,
-                          marginBottom: 4
+                          alignItems: 'center'
                         }}
                       >
-                        <span style={{
-                          textDecoration: item.copied ? 'line-through' : 'none',
-                          overflowWrap: 'anywhere'
-                        }}>
-                          {item.rfid}
+                        <span style={{ wordBreak: 'break-all' }}>
+                          {rfid}
                         </span>
-
-                        <button
-                          onClick={() => copyRFID(x.rows[0].id, item.rfid)}
-                          style={{
-                            ...button,
-                            padding: '2px 4px',
-                            fontSize: 8
-                          }}
-                          title={item.copied ? 'Sudah dicopy' : 'Copy RFID'}
-                        >
-                          <i className="ti ti-copy" />
-                        </button>
                       </div>
-                    ))
-                  }
+                    );
+                  })}
                 </td>
+
 
                 <td style={cell}>{formatTime(x.last_sync)}</td>
 

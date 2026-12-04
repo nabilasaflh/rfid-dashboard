@@ -519,6 +519,87 @@ const lookupByDocument = isXerafy || isSticker;
   };
 }
 
+
+async function getRFIDDataWithStatus() {
+  const apiUrl = process.env.RFID_API_URL;
+
+  if (!apiUrl) {
+    throw new Error('URL API RFID belum dikonfigurasi');
+  }
+
+  const response = await fetch(apiUrl, {
+    signal: AbortSignal.timeout(30000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`API RFID mengembalikan status ${response.status}`);
+  }
+
+  const companyData = await response.json();
+
+  if (!Array.isArray(companyData)) {
+    throw new Error('Format response API RFID bukan array');
+  }
+
+  // Ambil status lokal untuk dicocokkan dengan data perusahaan
+  const [localRows] = await db.query(`
+    SELECT
+      id, doc_no, seq, rfid, scanned_rfid, sticker_status
+    FROM rfid_data
+  `);
+
+  const [statusRows] = await db.query(`
+    SELECT doc_no, rfid, status
+    FROM rfid_status
+  `);
+
+  const localMap = new Map(
+    localRows.map(row => [
+      `${row.doc_no}|${row.seq}`,
+      row
+    ])
+  );
+
+  const processStatusMap = new Map(
+    statusRows.map(row => [
+      `${row.doc_no}|${row.rfid}`,
+      row.status
+    ])
+  );
+
+  return companyData.map(item => {
+    const local = localMap.get(`${item.doc_no}|${item.seq}`);
+
+    const isSticker =
+      String(item.ktgr || '').trim().toUpperCase() === 'RFID STICKER';
+
+    const stickerStatus = local?.sticker_status || 'UNPROCESSED';
+
+    return {
+      ...item,
+
+      // Status proses RFID umum
+      process_status:
+        processStatusMap.get(`${item.doc_no}|${item.rfid}`) || 'UNPAIRED',
+
+      // Status proses RFID Sticker
+      ...(isSticker ? {
+        id: local?.id ?? null,
+        scanned_rfid: local?.scanned_rfid || null,
+        sticker_status: stickerStatus,
+
+        // RFID hasil pairing berasal dari proses lokal
+        rfid:
+          ['PROCESSED', 'COMPLETE'].includes(stickerStatus) &&
+          local?.rfid
+            ? local.rfid
+            : item.rfid
+      } : {})
+    };
+  });
+}
+
+
 app.get('/api/rfid', async (req, res) => {
   try {
     try {
@@ -746,31 +827,22 @@ app.post('/api/rfid/pair', async (req, res) => {
   }
 });
 
+
 app.get('/api/rfid-with-status', async (req, res) => {
   try {
-    try {
-      await syncRFIDData();
-    } catch (error) {
-      console.warn('AUTO SYNC RFID WITH STATUS GAGAL:', error.message);
-    }
-
-    const [rows] = await db.query(`
-      SELECT r.*, COALESCE(s.status, 'UNPAIRED') AS process_status
-      FROM rfid_data r
-      LEFT JOIN rfid_status s
-        ON r.doc_no = s.doc_no AND r.rfid = s.rfid
-      ORDER BY r.id ASC
-    `);
-
+    const rows = await getRFIDDataWithStatus();
     res.json(rows);
+
   } catch (error) {
     console.error('ERROR RFID WITH STATUS:', error);
-    res.status(500).json({
-      message: 'Gagal mengambil data RFID dengan status',
+
+    res.status(502).json({
+      message: 'Gagal mengambil data RFID dari API perusahaan',
       error: error.message
     });
   }
 });
+
 
 app.get('/api/xerafy-request', async (req, res) => {
   try {
@@ -1158,55 +1230,6 @@ app.post('/api/sticker/submit', async (req, res) => {
   }
 });
 
-
-app.post('/api/sticker/copy', async (req, res) => {
-  try {
-    const { id } = req.body;
-
-    if (!id) {
-      return res.status(400).json({ message: 'ID wajib diisi' });
-    }
-
-    const [rows] = await db.query(`
-      SELECT id
-FROM rfid_data
-WHERE rfid = ?
-AND id <> ?
-AND (
-  UPPER(TRIM(ktgr)) <> 'RFID STICKER'
-  OR sticker_status IN ('PROCESSED', 'COMPLETE')
-)
-LIMIT 1
-    `, [id]);
-
-    if (!rows.length) {
-      return res.status(404).json({
-        message: 'Data RFID Sticker tidak ditemukan'
-      });
-    }
-
-    if (!rows[0].rfid) {
-      return res.status(400).json({ message: 'RFID belum diproses' });
-    }
-
-    await db.query(`
-      UPDATE rfid_data
-      SET copied_at = NOW(), sticker_status = 'COMPLETE'
-      WHERE id = ?
-    `, [id]);
-
-    res.json({
-      message: 'RFID berhasil dicopy',
-      data: { id, status: 'COMPLETE' }
-    });
-  } catch (error) {
-    console.error('ERROR STICKER COPY:', error);
-    res.status(500).json({
-      message: 'Gagal memperbarui status RFID',
-      error: error.message
-    });
-  }
-});
 
 app.get('/api/stok-xerafy', async (req, res) => {
   try {
@@ -1847,6 +1870,135 @@ async function startServer() {
     await db.query('SELECT 1');
 
     console.log('Koneksi MySQL berhasil');
+
+
+// API GET PAIRED RFID STICKER
+app.get('/api/paired/sticker', async (req, res) => {
+  try {
+    const allData = await getRFIDDataWithStatus();
+
+    const pairedData = allData.filter(item =>
+      String(item.ktgr || '').trim().toUpperCase() === 'RFID STICKER' &&
+      String(item.sticker_status || '').trim().toUpperCase() === 'PROCESSED' &&
+      item.rfid &&
+      String(item.rfid).trim() !== ''
+    );
+
+    res.json({
+      success: true,
+      total: pairedData.length,
+      data: pairedData.map(item => ({
+        ...item,
+        status: 'PAIRED'
+      }))
+    });
+
+  } catch (error) {
+    console.error('ERROR GET PAIRED STICKER:', error);
+
+    res.status(502).json({
+      success: false,
+      message: 'Gagal mengambil data Paired RFID Sticker',
+      error: error.message
+    });
+  }
+});
+
+
+// API POST COMPLETE RFID STICKER
+app.post('/api/paired/sticker/complete', async (req, res) => {
+  const connection = await db.getConnection();
+
+  try {
+    const id = Number(req.body.id);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'ID tidak valid'
+      });
+    }
+
+    await connection.beginTransaction();
+
+    const [rows] = await connection.query(`
+      SELECT id, sticker_status, rfid
+      FROM rfid_data
+      WHERE id = ?
+        AND UPPER(TRIM(ktgr)) = 'RFID STICKER'
+      LIMIT 1
+      FOR UPDATE
+    `, [id]);
+
+    if (!rows.length) {
+      await connection.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: 'Data RFID Sticker tidak ditemukan'
+      });
+    }
+
+    const data = rows[0];
+    const status = String(data.sticker_status || '').trim().toUpperCase();
+
+    if (status === 'COMPLETE') {
+      await connection.commit();
+
+      return res.json({
+        success: true,
+        message: 'Data sudah Complete',
+        data: { id, status: 'COMPLETE' }
+      });
+    }
+
+    if (
+      status !== 'PROCESSED' ||
+      !data.rfid ||
+      !String(data.rfid).trim()
+    ) {
+      await connection.rollback();
+
+      return res.status(409).json({
+        success: false,
+        message: 'Data belum berstatus Paired'
+      });
+    }
+
+    await connection.query(`
+      UPDATE rfid_data
+      SET sticker_status = 'COMPLETE',
+          copied_at = COALESCE(copied_at, NOW())
+      WHERE id = ?
+    `, [id]);
+
+    await connection.commit();
+
+    return res.json({
+      success: true,
+      message: 'Data berhasil diperbarui menjadi Complete',
+      data: {
+        id,
+        status: 'COMPLETE'
+      }
+    });
+
+  } catch (error) {
+    await connection.rollback();
+
+    console.error('ERROR POST STICKER COMPLETE:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Gagal memperbarui status RFID Sticker',
+      error: error.message
+    });
+
+  } finally {
+    connection.release();
+  }
+});
+
 
     app.listen(PORT, () => {
       console.log(`Backend berjalan di http://localhost:${PORT}`);

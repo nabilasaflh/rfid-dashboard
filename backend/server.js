@@ -352,6 +352,7 @@ app.post('/api/change-password', async (req, res) => {
   }
 });
 
+
 app.post('/api/rfid/mark-printed', async (req, res) => {
   try {
     const { ids } = req.body;
@@ -370,28 +371,29 @@ app.post('/api/rfid/mark-printed', async (req, res) => {
 
     if (!validIds.length) {
       return res.status(400).json({
-        message: 'ID pairing tidak valid'
+        message: 'ID RFID Sticker tidak valid'
       });
     }
 
     const placeholders = validIds.map(() => '?').join(',');
 
     const [result] = await db.query(`
-      UPDATE rfid_tag_pairings
+      UPDATE rfid_data
       SET printed_at = COALESCE(printed_at, NOW())
       WHERE id IN (${placeholders})
+        AND UPPER(TRIM(ktgr)) = 'RFID STICKER'
     `, validIds);
 
     res.json({
-      message: 'RFID berhasil ditandai sebagai printed',
+      message: 'RFID Sticker berhasil ditandai sebagai Printed',
       updated: result.affectedRows
     });
 
   } catch (error) {
-    console.error('ERROR MARK PRINTED:', error);
+    console.error('ERROR MARK STICKER PRINTED:', error);
 
     res.status(500).json({
-      message: 'Gagal menandai RFID sebagai printed',
+      message: 'Gagal memperbarui status Printed',
       error: error.message
     });
   }
